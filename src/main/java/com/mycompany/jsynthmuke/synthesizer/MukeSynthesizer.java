@@ -2,13 +2,10 @@ package com.mycompany.jsynthmuke.synthesizer;
 
 import com.jsyn.*;
 import com.jsyn.unitgen.*;
-import java.util.logging.Level;
-import java.util.logging.Logger;
 
 public class MukeSynthesizer {
     public Synthesizer synth;
     public Oscillator oscillator;
-    public LinearRamp lag;
     public Filter filter;
     public LineOut lineOut;
     public int attack;
@@ -16,137 +13,139 @@ public class MukeSynthesizer {
     public double sustain;
     public int release;
     public double defaultAmp;
-    public boolean noteOn;
-    public boolean startComplete;
+    public volatile boolean noteOn;
+
+    private volatile Thread adsrThread;
 
     public MukeSynthesizer() {
-        // initializes synth and the chain of components
         synth = JSyn.createSynthesizer();
 
-        // creates Oscillator. Adds to chain
         oscillator = new Oscillator(WaveType.SAWTOOTH);
         synth.add(oscillator);
 
-        // creates a LinearRamp to smooth out amplitude changes and avoid pops. Adds to chain
-        //lag = new LinearRamp();
-        //synth.add(lag);
-
-        // Add the High Pass Filter. Adds to chain.
         filter = new Filter();
         synth.add(filter);
 
-        // Add an output mixer. Adds to chain
         lineOut = new LineOut();
         synth.add(lineOut);
 
-        // Set the minimum, current and maximum values for the port.
-        //lag.output.connect(oscillator.amplitude);
-        //lag.input.setup(0.0, 0.5, 1.0);
-        //lag.time.set(0.2);
-        
         oscillator.output.connect(filter.input);
-        
         filter.output.connect(0, lineOut.input, 0);
         filter.output.connect(0, lineOut.input, 1);
 
         synth.start();
         oscillator.frequency.set(0);
-        
         noteOn = false;
-        startComplete = false;
-    }
-
-    // plays the freq for certain amount of time
-    public void playNoteForTime(double freq, int time) {
-        oscillator.frequency.set(freq);
-
-        lineOut.start();
-
-        try {
-            Thread.sleep(time);
-        } catch (InterruptedException e) {
-            e.printStackTrace();
-        }
-
-        lineOut.stop();
-
     }
 
     public void startNote(double freq) {
-        if (startComplete) {
-            return;
+        noteOn = true;
+
+        // Cancel any in-progress ADSR
+        Thread prev = adsrThread;
+        if (prev != null) {
+            prev.interrupt();
         }
-        if (!noteOn) {
-            stopNote();
-            return;
-        }
+
         oscillator.amplitude.set(0);
         oscillator.frequency.set(freq);
         lineOut.start();
-        
-        if (attack > 0) {
-            for (int i = 0; i < 100; i++) {
-                double currentAmp = oscillator.amplitude.get();
 
-                try {
-                    Thread.sleep(attack / 100);
-                } catch (InterruptedException ex) {
-                    Logger.getLogger(MukeSynthesizer.class.getName()).log(Level.SEVERE, null, ex);
-                }
-                if (noteOn) {
-                    oscillator.amplitude.set(currentAmp + defaultAmp / 100);
-                } else {
-                    stopNote();
+        Thread t = new Thread(this::runAdsr);
+        t.setDaemon(true);
+        adsrThread = t;
+        t.start();
+    }
+
+    private void runAdsr() {
+        try {
+            // Attack: ramp amplitude from 0 to defaultAmp
+            long attackStep = Math.max(1L, attack / 100L);
+            for (int i = 1; i <= 100; i++) {
+                if (!noteOn || Thread.currentThread().isInterrupted()) {
+                    runRelease();
                     return;
                 }
+                Thread.sleep(attackStep);
+                oscillator.amplitude.set(defaultAmp * i / 100.0);
             }
-        }
-        
-        if (decay > 0) {
-            for (int i = 0; i < 100; i++) {
-                double currentAmp = oscillator.amplitude.get();
 
-                try {
-                    Thread.sleep(decay / 100);
-                } catch (InterruptedException ex) {
-                    Logger.getLogger(MukeSynthesizer.class.getName()).log(Level.SEVERE, null, ex);
-                }
-                
-                if (noteOn) {
-                    oscillator.amplitude.set(currentAmp - (defaultAmp * (sustain / 100)) / 100);
-                } else {
-                    stopNote();
+            // Decay: ramp amplitude from defaultAmp down to sustainLevel
+            double sustainLevel = defaultAmp * (1.0 - sustain / 100.0);
+            long decayStep = Math.max(1L, decay / 100L);
+            for (int i = 1; i <= 100; i++) {
+                if (!noteOn || Thread.currentThread().isInterrupted()) {
+                    runRelease();
                     return;
                 }
+                Thread.sleep(decayStep);
+                oscillator.amplitude.set(defaultAmp + (sustainLevel - defaultAmp) * i / 100.0);
             }
+
+            oscillator.amplitude.set(sustainLevel);
+
+            // Hold at sustain level until note is released
+            while (noteOn && !Thread.currentThread().isInterrupted()) {
+                Thread.sleep(5);
+            }
+
+            runRelease();
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            // New note started; new thread handles audio from here
         }
-        
-        startComplete = true;
     }
 
     public void stopNote() {
-        double startingAmp = oscillator.amplitude.get();
-        if (release > 0) {
-            for (int i = 0; i < 100; i++) {
-                double currentAmp = oscillator.amplitude.get();
+        noteOn = false;
+        // The ADSR thread detects noteOn=false and performs the release.
+        // If no ADSR thread is alive (e.g. playNoteForTime), run release directly.
+        Thread curr = adsrThread;
+        if (curr == null || !curr.isAlive()) {
+            Thread t = new Thread(() -> {
                 try {
-                    Thread.sleep(release / 100);
-                } catch (InterruptedException ex) {
-                    Logger.getLogger(MukeSynthesizer.class.getName()).log(Level.SEVERE, null, ex);
+                    runRelease();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
                 }
-                oscillator.amplitude.set(currentAmp - startingAmp / 100);
-            }
+            });
+            t.setDaemon(true);
+            t.start();
         }
-        oscillator.frequency.set(0);
-        oscillator.amplitude.set(defaultAmp);
-        lineOut.stop();
-        startComplete = false;
     }
-    
+
+    private void runRelease() throws InterruptedException {
+        double startAmp = oscillator.amplitude.get();
+        long releaseStep = Math.max(1L, release / 100L);
+        for (int i = 1; i <= 100; i++) {
+            if (noteOn) return; // New note started; abort release
+            Thread.sleep(releaseStep);
+            oscillator.amplitude.set(startAmp * (100 - i) / 100.0);
+        }
+        if (!noteOn) {
+            oscillator.amplitude.set(0);
+            oscillator.frequency.set(0);
+            lineOut.stop();
+        }
+    }
+
+    // Plays the note for a fixed duration without ADSR
+    public void playNoteForTime(double freq, int time) {
+        oscillator.frequency.set(freq);
+        lineOut.start();
+        try {
+            Thread.sleep(time);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        lineOut.stop();
+    }
+
     public Synthesizer getSynth() {
         return synth;
     }
-    
+
     public void setDefaultAmp(double defaultAmp) {
         this.defaultAmp = defaultAmp;
     }
@@ -166,7 +165,7 @@ public class MukeSynthesizer {
     public void setRelease(int release) {
         this.release = release;
     }
-    
+
     public void setNoteOn(boolean noteOn) {
         this.noteOn = noteOn;
     }
